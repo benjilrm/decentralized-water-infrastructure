@@ -1,0 +1,116 @@
+
+# Set up
+
+Import packages
+```{r}
+library(sf)
+library(tmap)
+library(tidyverse)
+library(terra)
+library(here)
+library(exactextractr)
+```
+
+Set settings and universal variables
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here())
+```
+
+Set settings and universal variables
+```{r}
+tmap_mode(mode = "view")
+
+crs = 3310
+```
+
+
+# Import data
+
+Raster representing total population in California from Depsky, 2022 and downloaded from the [project's GitHub](https://github.com/njdepsky/CA-POP/tree/v1_0_0)
+
+Assign any cells with no population to NA
+```{r}
+pop_raster = rast("Data/Inputs/Population raster/CAPOP_2020_100m_TOTAL.tif/CAPOP_2020_100m_TOTAL.tif")%>%
+  project(paste("epsg:", crs, sep = ""))
+
+pop_raster = ifel(pop_raster > 0, pop_raster, NA)
+```
+
+
+We also import a shapefile of drinking water system area boundaries, obtained from [the California Stae Geoportal](https://gis.data.ca.gov/datasets/waterboards::california-drinking-water-system-area-boundaries-sabl/about).
+
+We filter for only community systems, and since some systems have both jurisdictional and water service area boundaries, we choose just one polygon per system to avoid duplicates (choosing water service area boundary if available, and jurisdictional boundary if not).
+
+```{r}
+cws = read_sf("Data/Inputs/CWS boundaries/California_Drinking_Water_System_Area_Boundaries_(SABL).geojson")%>%
+  rename(pwsid = 2)%>%
+  filter(STATE_CLASSIFICATION == "COMMUNITY")%>%
+  group_by(pwsid)%>%
+  slice_max(BOUNDARY_TYPE == "Water Service Area", n = 1)%>%
+  select(pwsid)%>%
+  st_transform(crs = crs)
+```
+
+
+# Spatial processing
+
+Our overarching goal is to identify populated areas outside of CWS service areas. So we exclude any cells in the population raster that are fully within a CWS. For cells partially within a CWS, we use areal apportionment to assign the cell’s population between the CWS and the non-CWS portions, proportional to area (e.g. if 50/50 CWS and non-CWS area, then assign population 50/50; if the cell’s area is 90% CWS and 10% non-CWS, then 90/10). 
+
+
+Dissolve all CWS polygons into a single terra vector object to avoid double-counting overlaps
+```{r}
+cws_union = st_union(cws)
+```
+
+Calculate the fraction of each cell that's covered by any CWS boundary 
+```{r}
+coverage = exactextractr::coverage_fraction(pop_raster, cws_union)[[1]]
+```
+
+Using this fraction, calculate the non-CWS population for each cell
+```{r}
+non_cws_fraction = 1 - coverage
+pop_non_cws = pop_raster * non_cws_fraction
+
+# Set fully covered cells to NA
+pop_non_cws[non_cws_fraction == 0] = NA
+```
+## Contiguous cells
+
+Ex: if there are no contiguous populated cells outside of the CWS boundaries, assign everyone in the raster cell to the CWS, and assume the residential population in that raster cell is entirely served by the CWS.
+
+Set a threshold for coverage to avoid tiny slivers (ex: at least 10% of cell outside CWS)
+```{r}
+candidate_cells = non_cws_fraction >= 0.10
+candidate_cells = candidate_cells & (pop_raster > 0)
+candidate_cells[candidate_cells == 0] = NA
+```
+
+Identify clusters using 8-direction connectivity (bordering candidate cells in any direction, including diagonal)
+
+Only keep clusters with more than 1 contiguous cell 
+```{r}
+clusters = patches(candidate_cells, directions = 8)
+cluster_sizes = freq(clusters)
+
+keep_clusters = cluster_sizes$value[
+  cluster_sizes$count > 1]
+
+candidate_cells_filtered = clusters %in% keep_clusters
+```
+
+Extract population values only in qualifying clusters
+```{r}
+pop_non_cws_filtered = pop_non_cws
+pop_non_cws_filtered[!candidate_cells_filtered] = NA
+```
+
+Compare to see the difference
+```{r}
+plot(pop_non_cws_filtered)
+plot(pop_non_cws)
+```
+
+
+
+
