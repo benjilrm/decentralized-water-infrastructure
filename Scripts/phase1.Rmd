@@ -49,6 +49,8 @@ cws = read_sf("Data/Inputs/CWS boundaries/California_Drinking_Water_System_Area_
   slice_max(BOUNDARY_TYPE == "Water Service Area", n = 1)%>%
   select(pwsid)%>%
   st_transform(crs = crs)
+
+st_write(cws, "Data/Intermediate/20261204_cws_filtered.gpkg")
 ```
 
 
@@ -75,42 +77,44 @@ pop_non_cws = pop_raster * non_cws_fraction
 # Set fully covered cells to NA
 pop_non_cws[non_cws_fraction == 0] = NA
 ```
+
 ## Contiguous cells
 
-Ex: if there are no contiguous populated cells outside of the CWS boundaries, assign everyone in the raster cell to the CWS, and assume the residential population in that raster cell is entirely served by the CWS.
+For cells intersecting CWS boundaries: if there are no contiguous populated cells outside of the CWS boundaries, assign everyone in the raster cell to the CWS, and assume the residential population in that raster cell is entirely served by the CWS.
 
-Set a threshold for coverage to avoid tiny slivers (ex: at least 10% of cell outside CWS)
+First, we want to split into 2 rasters: one for populated cells entirely outside any CWS, and another for populated cells partially overlapping a CWS. 
+
 ```{r}
-candidate_cells = non_cws_fraction >= 0.10
-candidate_cells = candidate_cells & (pop_raster > 0)
-candidate_cells[candidate_cells == 0] = NA
+fully_outside = !is.na(pop_raster) & coverage == 0
+partial = !is.na(pop_raster) & coverage > 0 & coverage < 1
 ```
 
-Identify clusters using 8-direction connectivity (bordering candidate cells in any direction, including diagonal)
-
-Only keep clusters with more than 1 contiguous cell 
+Next, we can generate a matrix to identify, for every cell in the raster (regardless of CWS overlap or population), whether it neighbours a populated cell that has no intersection with CWSs (other than itself). We include diagonal neighbours (8-neighbourhood).
 ```{r}
-clusters = patches(candidate_cells, directions = 8)
-cluster_sizes = freq(clusters)
+w = matrix(1, 3, 3)
+w[2, 2] = 0
 
-keep_clusters = cluster_sizes$value[
-  cluster_sizes$count > 1]
-
-candidate_cells_filtered = clusters %in% keep_clusters
+touches_outside = terra::focal(as.numeric(fully_outside), w = w, fun = "max", na.rm = T, fillNA = FALSE)
 ```
 
-Extract population values only in qualifying clusters
+Now, we can set a condition for which cells to keep: cells that are
+1) Themselves not overlapping any CWS
+2) Have partial overlap with a CWS but border at least one neighbouring populated cell that is fully outside a CWS.
 ```{r}
-pop_non_cws_filtered = pop_non_cws
-pop_non_cws_filtered[!candidate_cells_filtered] = NA
+keep = fully_outside | (partial & touches_outside == 1)
+
+pop_non_cws_final = ifel(keep, pop_non_cws, NA)
 ```
 
-Compare to see the difference
+Plot to compare
 ```{r}
-plot(pop_non_cws_filtered)
 plot(pop_non_cws)
+plot(pop_non_cws_final)
 ```
 
-
-
+Export for manual comparison and eye test in ArcGIS
+```{r}
+writeRaster(pop_non_cws_final, "Data/Outputs/pop_non_cws_final.tif", overwrite = T, datatype = "FLT4S", NAflag = -9999)
+writeRaster(pop_non_cws, "Data/Intermediate/pop_non_cws_not_filtered.tif", overwrite = T, datatype = "FLT4S", NAflag = -9999)
+```
 
