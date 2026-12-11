@@ -1,0 +1,74 @@
+
+# Set up
+
+Import packages
+```{r}
+library(sf)
+library(tmap)
+library(tidyverse)
+library(terra)
+library(here)
+library(exactextractr)
+```
+
+Set settings and universal variables
+```{r setup, include=FALSE}
+knitr::opts_knit$set(root.dir = here())
+```
+
+Set settings and universal variables
+```{r}
+tmap_mode(mode = "view")
+
+crs = 3310
+```
+
+
+# Import data
+
+Community water system area boundaries (generated in 'phase1_raster.Rmd')
+```{r}
+cws = st_read("Data/Intermediate/20261204_cws_filtered.gpkg")
+```
+
+Geodatabase with parcel data provided by WESS team via Box, alongside the corresponding Data Dictionary.
+The Data Dictionary contains a column 'USE_CODE_STD_LPS' (Standardized Use Code) that we can use to filter for residential parcels. In the separate LandUse sheet of the dictionary, we see that values in the 1000-1019 range are residential (single), and 1100-1999 are residential (multi-family).These are the values we want to filter for. 
+
+Due to the massive size of the original parcel dataset (>12 million parcels), I did some preprocessing in ArcGIS Pro to separate the dataset into two layers: 1) one for parcels completely outside a CWS, and 2) another for parcels partially overlapping at least one CWS
+```{r}
+resi_parcels_outside = st_read("Data/Intermediate/20261210_residential_parcels/20261210_residential_parcels.shp")%>%
+  st_transform(crs)%>%
+  filter(USE_CODE_S >= 1000 & USE_CODE_S < 2000)
+
+resi_parcels_partial = st_read("Data/Intermediate/20261210_residential_parcels/20261211_residential_parcels_partial_intersect.shp")%>%
+  st_transform(crs)%>%
+  filter(USE_CODE_S >= 1000 & USE_CODE_S < 2000)%>%
+  mutate(parcel_id = row_number())
+```
+Now, out of the parcels partially overlapping a CWS, we decided to only keep the ones where less than half of the parcel's area overlapped a CWS. In other words, >50% of the parcel area has to be outside a CWS. 
+So we calculate the intersections between these parcels and the CWS layer, summing to calculate the total area of overlap for each parcel across all CWS (since a parcel could overlap with multiple CWS). We then join this intersection dataframe back to our master parcel sf and filter for parcels where the CWS overlap area is <50% of the parcel's total area. 
+```{r}
+cws_intersections = st_intersection(resi_parcels_partial%>%select(parcel_id), cws)%>%
+  mutate(cws_area = st_area(geometry)) %>%
+  st_drop_geometry() %>%
+  group_by(parcel_id) %>%
+  summarise(cws_area = as.numeric(sum(cws_area)))
+
+resi_parcels_partial_filtered = resi_parcels_partial %>%
+  left_join(cws_intersections, by = "parcel_id") %>%
+  filter(cws_area / SHAPE_Area < 0.5)
+```
+We can now combined our filtered partial-overlap parcels with the parcels totally outside of CWS, yielding our final processed dataset of parcels that likely rely on decentralized water infrastructure. 
+```{r}
+resi_parcels_noncws = bind_rows(resi_parcels_partial_filtered, resi_parcels_outside)%>%
+  rename(apn = PARCELAPN, address = SITE_ADDR, city = SITE_CITY, zip = SITE_ZIP)%>%
+  select(apn, address, city, zip)
+```
+This dataset spans 440k parcels across the state.
+
+# Export
+```{r}
+st_write(resi_parcels_noncws, "Data/Outputs/p1/20261211_residential_parcels_noncws.gpkg", delete_dsn = T)
+```
+
+
